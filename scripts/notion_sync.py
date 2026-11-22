@@ -76,7 +76,34 @@ def notion(method, url, token, body=None):
         with urllib.request.urlopen(req) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        sys.exit(f"Notion API 오류 {e.code}: {e.read().decode()}")
+        raise NotionError(e.code, e.read().decode())
+
+
+class NotionError(Exception):
+    def __init__(self, code, body):
+        super().__init__(f"Notion API 오류 {code}: {body}")
+        self.code = code
+
+
+def diagnose(db_id, token):
+    """DB를 못 찾았을 때: 이 토큰으로 보이는 DB 목록과, 입력한 ID가 무엇인지 출력"""
+    print("\n===== 진단 =====")
+    try:
+        page = notion("GET", f"/pages/{db_id}", token)
+        print(f"입력한 ID는 DB가 아니라 '페이지'입니다 ({page.get('url')}). DB의 ID를 넣어야 해요.")
+    except NotionError:
+        print("입력한 ID는 이 토큰으로 페이지로도 보이지 않습니다.")
+    res = notion("POST", "/search", token,
+                 {"filter": {"value": "database", "property": "object"}, "page_size": 50})
+    dbs = res.get("results", [])
+    if not dbs:
+        print("이 토큰으로 볼 수 있는 DB가 하나도 없습니다 → 토큰을 만든 워크스페이스가 다르거나 권한이 없습니다.")
+    else:
+        print("이 토큰으로 볼 수 있는 DB 목록 (NOTION_DATABASE_ID에 아래 id 중 하나를 넣으세요):")
+        for d in dbs:
+            title = "".join(t.get("plain_text", "") for t in d.get("title", [])) or "(제목 없음)"
+            print(f"  - {title} | id={d['id'].replace('-', '')} | {d.get('url')}")
+    print("================")
 
 
 def existing_links(db_id, token):
@@ -128,14 +155,23 @@ def main():
 
     token = os.environ["NOTION_TOKEN"]
     db_id = os.environ["NOTION_DATABASE_ID"]
-    have = existing_links(db_id, token)
+    try:
+        have = existing_links(db_id, token)
+    except NotionError as e:
+        print(e)
+        if e.code in (400, 404):
+            diagnose(db_id, token)
+        sys.exit(1)
 
     added = 0
     for p in problems:
         if normalize(p["link"]) in have:
             continue
-        notion("POST", "/pages", token,
-               {"parent": {"database_id": db_id}, "properties": to_properties(p)})
+        try:
+            notion("POST", "/pages", token,
+                   {"parent": {"database_id": db_id}, "properties": to_properties(p)})
+        except NotionError as e:
+            sys.exit(f"{p['title']} 추가 실패: {e}")
         print("추가:", p["title"])
         added += 1
     print(f"완료: {added}개 추가, {len(problems) - added}개는 이미 있음")
